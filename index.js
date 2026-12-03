@@ -1,0 +1,412 @@
+import express from 'express';
+import cors from 'cors';
+import 'dotenv/config';
+import dns from 'node:dns';
+import { MongoClient, ObjectId } from 'mongodb';
+
+/**
+ * Equipment query contract (keep in sync with the client's types/equipment.ts).
+ *
+ * GET /equipments accepts these optional query params:
+ *   search      case-insensitive match on name, category, brand, model, location, description
+ *   category    category match (case-insensitive)
+ *   status      status match (case-insensitive: Pending | Approved | Rejected)
+ *   rentalType  rental type match (case-insensitive: Daily | Weekly | Monthly)
+ *   condition   condition match (case-insensitive: New | Excellent | Good | Fair)
+ *   location    case-insensitive location match
+ *   availability  available (quantity > 0) | unavailable (quantity <= 0)
+ *   ownerId     matches the embedded owner.id
+ *   minPrice    minimum price (inclusive)
+ *   maxPrice    maximum price (inclusive)
+ *   sort        newest (default) | oldest | price-asc | price-desc | name-asc | name-desc
+ *
+ * Param names are matched case-insensitively (`rentaltype` works) and a few
+ * common aliases are accepted (`q` -> search, `conditon` -> condition,
+ * `min_price`/`max_price` -> minPrice/maxPrice). Match values are trimmed and
+ * compared case-insensitively.
+ *
+ * The response stays a plain JSON array so existing clients keep working.
+ *
+ * @typedef {Object} EquipmentQuery
+ * @property {string} [search]
+ * @property {string} [category]
+ * @property {string} [status]
+ * @property {string} [rentalType]
+ * @property {string} [condition]
+ * @property {string} [location]
+ * @property {string} [ownerId]
+ * @property {string|number} [minPrice]
+ * @property {string|number} [maxPrice]
+ * @property {string} [sort]
+ */
+
+const app = express();
+const port = process.env.PORT || 5000;
+
+// Middleware
+app.use(express.json());
+app.use(cors());
+
+const EQUIPMENT_COLLECTIONS = ['equipments', 'equipment', 'equipements'];
+
+// `mongodb+srv://` URIs are resolved with Node's own DNS resolver (c-ares).
+// If the machine hands Node a dead DNS server (e.g. a stale 127.0.0.1 left
+// behind by a VPN/proxy client), the SRV lookup fails with ECONNREFUSED even
+// though the OS resolver works. Check the lookup first and fall back to public
+// resolvers when the configured ones are unusable.
+async function ensureSrvResolution(hostname) {
+    const srvRecord = `_mongodb._tcp.${hostname}`;
+
+    try {
+        return await dns.promises.resolveSrv(srvRecord);
+    } catch (err) {
+        const fallbackServers = ['1.1.1.1', '8.8.8.8'];
+        console.warn(
+            `DNS SRV lookup failed (${err.code}). Retrying with ${fallbackServers.join(', ')}...`
+        );
+        dns.setServers(fallbackServers);
+        return dns.promises.resolveSrv(srvRecord);
+    }
+}
+
+const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@${'cluster0.3ylmuh3.mongodb.net'}/`);
+
+const connectedClient = await connectToMongoDB();
+const database = connectedClient.db("rentalhubdb");
+const users = database.collection("user");
+const equipments = database.collection("equipments");
+const bookings = database.collection("bookings");
+
+
+export async function connectToMongoDB() {
+    try {
+        await ensureSrvResolution('cluster0.3ylmuh3.mongodb.net');
+        await client.connect();
+        await client.db().command({ ping: 1 });
+        console.log("You successfully connected to MongoDB!");
+        return client;
+    } catch (err) {
+        console.error("Failed to connect to MongoDB:", err.message);
+        throw err;
+    }
+}
+
+// ─── Equipment query helpers ─────────────────────────────────────────────────
+
+function firstQueryValue(value) {
+    return Array.isArray(value) ? value[0] : value;
+}
+
+function toNumber(value) {
+    const raw = firstQueryValue(value);
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function escapeRegExp(value) {
+    return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Case-insensitive exact match, so `?condition=fair` matches "Fair". */
+function exactInsensitive(value) {
+    return new RegExp(`^${escapeRegExp(String(value).trim())}$`, 'i');
+}
+
+/**
+ * Reads a query param by any of the given names. Key casing is ignored, so
+ * `rentaltype`, `rentalType` and `RENTALTYPE` all resolve, and the extra names
+ * are tolerated aliases (`conditon` -> `condition`, `q` -> `search`).
+ */
+function readParam(params, ...names) {
+    for (const name of names) {
+        if (params[name] !== undefined) return params[name];
+    }
+
+    const wanted = new Set(names.map((name) => name.toLowerCase()));
+    for (const [key, value] of Object.entries(params)) {
+        if (wanted.has(key.toLowerCase())) return value;
+    }
+
+    return undefined;
+}
+
+/**
+ * Builds the MongoDB filter for the supported query params.
+ * @param {Record<string, unknown>} [params]
+ * @returns {Record<string, unknown>}
+ */
+function buildEquipmentQuery(params = {}) {
+    const query = {};
+
+    const search = String(firstQueryValue(readParam(params, 'search', 'q')) ?? '').trim();
+    if (search) {
+        const pattern = new RegExp(escapeRegExp(search), 'i');
+        query.$or = [
+            { name: pattern },
+            { category: pattern },
+            { brand: pattern },
+            { model: pattern },
+            { location: pattern },
+            { description: pattern },
+        ];
+    }
+
+    const category = firstQueryValue(readParam(params, 'category'));
+    if (category) query.category = exactInsensitive(category);
+
+    const status = firstQueryValue(readParam(params, 'status'));
+    if (status) query.status = exactInsensitive(status);
+
+    const rentalType = firstQueryValue(readParam(params, 'rentalType', 'rental_type'));
+    if (rentalType) query.rentalType = exactInsensitive(rentalType);
+
+    const condition = firstQueryValue(readParam(params, 'condition', 'conditon'));
+    if (condition) query.condition = exactInsensitive(condition);
+
+    const location = firstQueryValue(readParam(params, 'location'));
+    if (location) query.location = new RegExp(escapeRegExp(String(location).trim()), 'i');
+
+    const ownerId = firstQueryValue(readParam(params, 'ownerId', 'owner'));
+    if (ownerId) query['owner.id'] = ownerId;
+
+    const minPrice = toNumber(readParam(params, 'minPrice', 'min_price'));
+    const maxPrice = toNumber(readParam(params, 'maxPrice', 'max_price'));
+    if (minPrice !== undefined || maxPrice !== undefined) {
+        query.price = {};
+        if (minPrice !== undefined) query.price.$gte = minPrice;
+        if (maxPrice !== undefined) query.price.$lte = maxPrice;
+    }
+
+    const availability = String(firstQueryValue(readParam(params, 'availability')) ?? '')
+        .trim()
+        .toLowerCase();
+    if (availability === 'available') query.quantity = { $gt: 0 };
+    if (availability === 'unavailable') query.quantity = { $lte: 0 };
+
+    return query;
+}
+
+const EQUIPMENT_SORTS = {
+    newest: { createdAt: -1 },
+    oldest: { createdAt: 1 },
+    'price-asc': { price: 1 },
+    'price-desc': { price: -1 },
+    'name-asc': { name: 1 },
+    'name-desc': { name: -1 },
+};
+
+function getEquipmentSort(sort) {
+    const key = String(firstQueryValue(sort) ?? '').trim().toLowerCase();
+    return EQUIPMENT_SORTS[key] ?? EQUIPMENT_SORTS.newest;
+}
+
+/**
+ * Picks the first equipment collection that actually contains documents, so a
+ * filter that legitimately matches nothing doesn't fall back to another
+ * collection's unfiltered data.
+ */
+async function resolveEquipmentCollection() {
+    for (const name of EQUIPMENT_COLLECTIONS) {
+        const collection = database.collection(name);
+        const existing = await collection.findOne({}, { projection: { _id: 1 } });
+        if (existing) return collection;
+    }
+
+    return equipments;
+}
+
+/** Accepts either a MongoDB ObjectId string or a plain string `id` field. */
+function equipmentIdFilters(id) {
+    const filters = [];
+
+    if (ObjectId.isValid(id)) {
+        filters.push({ _id: new ObjectId(id) });
+    }
+
+    filters.push({ id });
+    filters.push({ _id: id });
+
+    return filters;
+}
+
+/** Finds one equipment document across the known collections. */
+async function findEquipmentById(id) {
+    for (const name of EQUIPMENT_COLLECTIONS) {
+        const collection = database.collection(name);
+        const document = await collection.findOne({ $or: equipmentIdFilters(id) });
+        if (document) return document;
+    }
+
+    return null;
+}
+
+function toIsoDate(value, fallback = null) {
+    if (!value) return fallback;
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
+}
+
+// ─── Routes ──────────────────────────────────────────────────────────────────
+
+app.get('/', (req, res) => {
+    res.send('RentalHub API is running!');
+});
+
+app.get('/users', async (req, res) => {
+    const cursor = users.find({});
+    const result = await cursor.toArray();
+    res.send(result);
+});
+
+// equipments related apis
+app.get(['/equipments', '/equipements', '/equipment'], async (req, res) => {
+    const filter = buildEquipmentQuery(req.query);
+    const collection = await resolveEquipmentCollection();
+    const result = await collection
+        .find(filter)
+        .sort(getEquipmentSort(readParam(req.query, 'sort')))
+        .toArray();
+
+    // Always reflect the current query; never let a browser/proxy cache a
+    // previous (unfiltered) response.
+    res.set('Cache-Control', 'no-store');
+    res.send(result);
+});
+
+app.get('/equipments/:id', async (req, res) => {
+    const equipment = await findEquipmentById(req.params.id);
+
+    if (!equipment) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    res.set('Cache-Control', 'no-store');
+    res.send(equipment);
+});
+
+app.post('/equipments', async (req, res) => {
+    const body = req.body ?? {};
+
+    if (!body.name || !body.category || !body.price || !body.location) {
+        return res.status(400).send({
+            message: 'Missing required fields: name, category, price, location',
+        });
+    }
+
+    const equipment = {
+        ...body,
+        price: Number(body.price) || 0,
+        quantity: Number(body.quantity) || 1,
+        status: body.status || 'Pending',
+        createdAt: body.createdAt || new Date().toISOString(),
+    };
+
+    const result = await equipments.insertOne(equipment);
+
+    res.status(201).send({
+        success: true,
+        insertedId: result.insertedId.toString(),
+        data: equipment,
+    });
+});
+
+async function deleteEquipmentById(id) {
+    const filters = equipmentIdFilters(id);
+
+    for (const name of EQUIPMENT_COLLECTIONS) {
+        const collection = database.collection(name);
+
+        for (const filter of filters) {
+            const result = await collection.deleteOne(filter);
+            if (result.deletedCount > 0) {
+                return result.deletedCount;
+            }
+        }
+    }
+
+    return 0;
+}
+
+// Supports both `DELETE /equipments/:id` and `DELETE /equipments?id=...`.
+app.delete(['/equipments/:id', '/equipments', '/equipment/:id'], async (req, res) => {
+    const id = req.params.id || firstQueryValue(readParam(req.query, 'id'));
+
+    if (!id) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const deletedCount = await deleteEquipmentById(String(id));
+
+    if (deletedCount === 0) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    res.send({ success: true, deletedId: String(id) });
+});
+
+// bookings related apis
+app.get('/bookings', async (req, res) => {
+    const filters = [];
+    const userId = firstQueryValue(readParam(req.query, 'userId', 'user_id'));
+    const email = firstQueryValue(readParam(req.query, 'email', 'userEmail', 'user_email'));
+    const status = firstQueryValue(readParam(req.query, 'status'));
+
+    if (userId) filters.push({ userId: String(userId) });
+    if (email) filters.push({ userEmail: String(email) });
+
+    const query = {};
+
+    if (filters.length === 1) {
+        Object.assign(query, filters[0]);
+    } else if (filters.length > 1) {
+        query.$or = filters;
+    }
+
+    if (status) {
+        query.status = exactInsensitive(status);
+    }
+
+    const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
+
+    res.set('Cache-Control', 'no-store');
+    res.send(result);
+});
+
+app.post('/bookings', async (req, res) => {
+    const body = req.body ?? {};
+    const createdAt = toIsoDate(body.createdAt, new Date().toISOString());
+
+    const booking = {
+        ...body,
+        startDate: toIsoDate(body.startDate, body.startDate),
+        endDate: toIsoDate(body.endDate, body.endDate),
+        createdAt,
+        updatedAt: new Date().toISOString(),
+    };
+
+    const result = await bookings.insertOne(booking);
+
+    res.status(201).send({
+        success: true,
+        bookingId: result.insertedId.toString(),
+        data: booking,
+    });
+});
+
+app.use((req, res) => {
+    res.status(404).send({ message: `Route not found: ${req.method} ${req.originalUrl}` });
+});
+
+// Express 5 forwards rejected async handlers here.
+app.use((err, req, res, next) => {
+    console.error('RentalHub API error:', err);
+    res.status(500).send({ message: 'Internal server error.' });
+});
+
+app.listen(port, () => {
+    console.log(`RentalHub server is running on port ${port}`);
+});
+
+// Required when deploying the API to Vercel.
+export default app;
