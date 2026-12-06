@@ -247,6 +247,64 @@ function toIsoDate(value, fallback = null) {
     return Number.isNaN(date.getTime()) ? fallback : date.toISOString();
 }
 
+// ─── Booking helpers ─────────────────────────────────────────────────────────
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function readText(value) {
+    return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Number of billable rental units (days / 7-day blocks / 30-day blocks). */
+function countRentalUnits(startDate, endDate, rentalType) {
+    const start = new Date(startDate).getTime();
+    const end = new Date(endDate).getTime();
+
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+        return 0;
+    }
+
+    const days = Math.max(1, Math.ceil((end - start) / MS_PER_DAY));
+
+    switch (String(rentalType || 'Daily').toLowerCase()) {
+        case 'weekly':
+            return Math.ceil(days / 7);
+        case 'monthly':
+            return Math.ceil(days / 30);
+        default:
+            return days;
+    }
+}
+
+/** Authoritative booking total; the client-side total is only a preview. */
+function calculateBookingTotal(price, quantity, rentalUnits) {
+    return Math.max(
+        0,
+        Math.round(Number(price || 0) * Number(quantity || 0) * rentalUnits)
+    );
+}
+
+function getFirstImageUrl(imageUrls) {
+    if (Array.isArray(imageUrls)) {
+        return readText(imageUrls[0]);
+    }
+
+    if (typeof imageUrls === 'string') {
+        return readText(imageUrls.split('\n')[0]);
+    }
+
+    return '';
+}
+
+function getEquipmentCompanyName(equipment) {
+    return (
+        readText(equipment.companyName) ||
+        readText(equipment.owner?.companyName) ||
+        readText(equipment.owner?.name) ||
+        'RentalHub'
+    );
+}
+
 // ─── Routes ──────────────────────────────────────────────────────────────────
 
 app.get('/', (req, res) => {
@@ -375,14 +433,115 @@ app.get('/bookings', async (req, res) => {
 
 app.post('/bookings', async (req, res) => {
     const body = req.body ?? {};
-    const createdAt = toIsoDate(body.createdAt, new Date().toISOString());
+    const user = body.user ?? {};
 
+    const userId = readText(user.id);
+    const userName = readText(user.name);
+    const userEmail = readText(user.email);
+    const equipmentId = readText(body.equipmentId);
+    const startDate = toIsoDate(body.startDate);
+    const endDate = toIsoDate(body.endDate);
+    const contactNumber = readText(body.contactNumber);
+    const deliveryAddress = readText(body.deliveryAddress);
+    const notes = readText(body.notes);
+    const quantity = Number(body.quantity);
+
+    if (!userId || !userEmail) {
+        return res.status(400).send({ message: 'Missing booking user information.' });
+    }
+
+    if (!equipmentId) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    if (!startDate || !endDate) {
+        return res.status(400).send({
+            message: 'Please choose a valid rental start and end date.',
+        });
+    }
+
+    if (new Date(endDate) < new Date(startDate)) {
+        return res.status(400).send({
+            message: 'The rental end date must be on or after the start date.',
+        });
+    }
+
+    if (!Number.isInteger(quantity) || quantity < 1) {
+        return res.status(400).send({ message: 'Please request at least one unit.' });
+    }
+
+    if (!contactNumber || !deliveryAddress) {
+        return res.status(400).send({
+            message: 'Contact number and delivery address are required.',
+        });
+    }
+
+    const equipment = await findEquipmentById(equipmentId);
+
+    if (!equipment) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    const equipmentStatus = String(equipment.status || '').toLowerCase();
+    const availableQuantity = Number(equipment.quantity) || 0;
+
+    if (equipmentStatus !== 'approved') {
+        return res.status(404).send({
+            message: 'This equipment is not available for booking.',
+        });
+    }
+
+    if (quantity > availableQuantity) {
+        return res.status(400).send({
+            message: `Only ${availableQuantity} unit(s) of this equipment are available.`,
+        });
+    }
+
+    const rentalUnits = countRentalUnits(
+        startDate,
+        endDate,
+        equipment.rentalType
+    );
+
+    if (rentalUnits < 1) {
+        return res.status(400).send({
+            message: 'The rental end date must be on or after the start date.',
+        });
+    }
+
+    const now = new Date().toISOString();
     const booking = {
-        ...body,
-        startDate: toIsoDate(body.startDate, body.startDate),
-        endDate: toIsoDate(body.endDate, body.endDate),
-        createdAt,
-        updatedAt: new Date().toISOString(),
+        equipmentId: readText(equipment.id) || String(equipment._id),
+        equipmentName: readText(equipment.name) || 'Equipment',
+        equipmentImage: getFirstImageUrl(equipment.imageUrls) || undefined,
+        equipmentCategory: readText(equipment.category) || undefined,
+        equipmentBrand: readText(equipment.brand) || undefined,
+        equipmentModel: readText(equipment.model) || undefined,
+
+        userId,
+        userName: userName || undefined,
+        userEmail,
+        contactNumber,
+        deliveryAddress,
+
+        ownerId: equipment.owner?.id != null ? String(equipment.owner.id) : undefined,
+        ownerName: readText(equipment.owner?.name) || undefined,
+        ownerEmail: readText(equipment.owner?.email) || undefined,
+        companyName: getEquipmentCompanyName(equipment),
+
+        rentalType: readText(equipment.rentalType) || 'Daily',
+        pricePerUnit: Number(equipment.price) || 0,
+        quantity,
+        rentalUnits,
+        startDate,
+        endDate,
+        totalAmount: calculateBookingTotal(equipment.price, quantity, rentalUnits),
+        notes: notes || undefined,
+
+        status: 'Pending',
+        paymentStatus: 'Unpaid',
+        createdAt: now,
+        updatedAt: now,
     };
 
     const result = await bookings.insertOne(booking);
