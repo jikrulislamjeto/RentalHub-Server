@@ -251,6 +251,12 @@ function toIsoDate(value, fallback = null) {
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
+/**
+ * Free bookings per customer. The next attempt must be paid for; keep this in
+ * sync with `FREE_BOOKING_LIMIT` in the client's `lib/booking.ts`.
+ */
+const FREE_BOOKING_LIMIT = 10;
+
 function readText(value) {
     return typeof value === 'string' ? value.trim() : '';
 }
@@ -431,6 +437,52 @@ app.get('/bookings', async (req, res) => {
     res.send(result);
 });
 
+// Booking totals:
+//   GET /bookings/count                            -> every booking in the database
+//   GET /bookings/count?bookerId=<customer id>     -> bookings made by that customer
+//   GET /bookings/count?email=<customer email>     -> bookings made by that email
+//   GET /bookings/count?bookerId=<id>&status=Pending
+//
+// `bookerId` is stored as `userId` on each booking, so it is accepted under
+// several aliases and combined with `email`/`status` the same way GET /bookings
+// combines its filters.
+app.get('/bookings/count', async (req, res) => {
+    const bookerId = firstQueryValue(
+        readParam(
+            req.query,
+            'bookerId',
+            'booker_id',
+            'userId',
+            'user_id',
+            'customerId'
+        )
+    );
+    const email = firstQueryValue(readParam(req.query, 'email', 'userEmail', 'user_email'));
+    const status = firstQueryValue(readParam(req.query, 'status'));
+
+    const filters = [];
+
+    if (bookerId) filters.push({ userId: String(bookerId) });
+    if (email) filters.push({ userEmail: String(email) });
+
+    const query = {};
+
+    if (filters.length === 1) {
+        Object.assign(query, filters[0]);
+    } else if (filters.length > 1) {
+        query.$or = filters;
+    }
+
+    if (status) {
+        query.status = exactInsensitive(status);
+    }
+
+    const count = await bookings.countDocuments(query);
+
+    res.set('Cache-Control', 'no-store');
+    res.send({ count });
+});
+
 app.post('/bookings', async (req, res) => {
     const body = req.body ?? {};
     const user = body.user ?? {};
@@ -448,6 +500,16 @@ app.post('/bookings', async (req, res) => {
 
     if (!userId || !userEmail) {
         return res.status(400).send({ message: 'Missing booking user information.' });
+    }
+
+    const bookingsUsed = await bookings.countDocuments({ userId });
+
+    if (bookingsUsed >= FREE_BOOKING_LIMIT) {
+        return res.status(402).send({
+            message: `This account has used all ${FREE_BOOKING_LIMIT} free bookings. Complete a payment to keep booking equipment.`,
+            code: 'BOOKING_LIMIT_REACHED',
+            count: bookingsUsed,
+        });
     }
 
     if (!equipmentId) {
