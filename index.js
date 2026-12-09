@@ -3,6 +3,9 @@ import cors from 'cors';
 import 'dotenv/config';
 import dns from 'node:dns';
 import { MongoClient, ObjectId } from 'mongodb';
+import Stripe from 'stripe';
+
+const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 
 /**
  * Equipment query contract (keep in sync with the client's types/equipment.ts).
@@ -76,7 +79,7 @@ const database = connectedClient.db("rentalhubdb");
 const users = database.collection("user");
 const equipments = database.collection("equipments");
 const bookings = database.collection("bookings");
-
+const payments = database.collection("payments");
 
 export async function connectToMongoDB() {
     try {
@@ -612,6 +615,116 @@ app.post('/bookings', async (req, res) => {
         success: true,
         bookingId: result.insertedId.toString(),
         data: booking,
+    });
+});
+
+/**
+ * Payment status lookup used by the client to enforce "pay only once".
+ *
+ * Query: `?userId=<id>&email=<email>` (either one is enough). Returns the most
+ * recent paid payment for that customer, if one exists.
+ */
+app.get('/payments/status', async (req, res) => {
+    const userId = readText(req.query?.userId);
+    const email = readText(req.query?.email);
+
+    if (!userId && !email) {
+        return res.status(400).send({ message: 'Missing userId or email.' });
+    }
+
+    const customerFilters = [];
+
+    if (userId) customerFilters.push({ userId });
+    if (email) customerFilters.push({ customerEmail: exactInsensitive(email) });
+
+    const payment = await payments.findOne(
+        { $or: customerFilters, paymentStatus: 'paid' },
+        { sort: { updatedAt: -1 } }
+    );
+
+    res.send({ paid: Boolean(payment), payment: payment ?? null });
+});
+
+app.post('/payments/checkout-verify', async (req, res) => {
+    const sessionId = readText(req.body?.sessionId ?? req.body?.session_id);
+
+    if (!sessionId) {
+        return res.status(400).send({ success: false, message: 'Session ID is required.' });
+    }
+
+    let checkout;
+
+    try {
+        checkout = await stripe.checkout.sessions.retrieve(sessionId, {
+            expand: ['line_items', 'payment_intent'],
+        });
+    } catch (error) {
+        console.error('Stripe checkout session lookup failed:', error.message);
+        return res.status(404).send({ success: false, message: 'Checkout session not found.' });
+    }
+
+    if (checkout.status !== 'complete' || checkout.payment_status !== 'paid') {
+        return res.send({
+            success: false,
+            paid: false,
+            alreadyVerified: false,
+            payment: null,
+            message: 'Payment not completed.',
+            paymentStatus: checkout.payment_status,
+        });
+    }
+
+    const paymentIntentId =
+        typeof checkout.payment_intent === 'string'
+            ? checkout.payment_intent
+            : checkout.payment_intent?.id ?? null;
+
+    const userId = checkout.metadata?.userId ?? null;
+    const now = new Date().toISOString();
+    const existing = await payments.findOne({ sessionId: checkout.id });
+    const alreadyVerified = Boolean(existing);
+
+    const payment = {
+        sessionId: checkout.id,
+        paymentIntentId,
+        status: checkout.status,
+        paymentStatus: checkout.payment_status,
+        amountTotal: checkout.amount_total,
+        currency: checkout.currency,
+        customerEmail:
+            checkout.customer_details?.email ?? checkout.customer_email ?? null,
+        userId,
+        lineItems: (checkout.line_items?.data ?? []).map((item) => ({
+            description: item.description,
+            quantity: item.quantity,
+            amountTotal: item.amount_total,
+        })),
+        updatedAt: now,
+    };
+
+    await payments.updateOne(
+        { sessionId: checkout.id },
+        { $set: payment, $setOnInsert: { createdAt: existing?.createdAt ?? now } },
+        { upsert: true }
+    );
+
+    // Grant the paid plan once. Invalid/missing ids are ignored on purpose.
+    let premiumGranted = false;
+
+    if (userId && ObjectId.isValid(userId)) {
+        const updateResult = await users.updateOne(
+            { _id: new ObjectId(userId) },
+            { $set: { premium: true } }
+        );
+        premiumGranted = updateResult.matchedCount > 0;
+    }
+
+    res.send({
+        success: true,
+        paid: true,
+        alreadyVerified,
+        premiumGranted,
+        payment: { ...payment, createdAt: existing?.createdAt ?? now },
     });
 });
 
