@@ -412,32 +412,91 @@ app.delete(['/equipments/:id', '/equipments', '/equipment/:id'], async (req, res
     res.send({ success: true, deletedId: String(id) });
 });
 
+// Booking lifecycle statuses. Keep in sync with the client's BOOKING_STATUSES.
+const BOOKING_STATUSES = [
+    'Pending',
+    'Confirmed',
+    'Active',
+    'Completed',
+    'Cancelled',
+    'Rejected',
+];
+
 // bookings related apis
 app.get('/bookings', async (req, res) => {
-    const filters = [];
     const userId = firstQueryValue(readParam(req.query, 'userId', 'user_id'));
     const email = firstQueryValue(readParam(req.query, 'email', 'userEmail', 'user_email'));
     const status = firstQueryValue(readParam(req.query, 'status'));
-
-    if (userId) filters.push({ userId: String(userId) });
-    if (email) filters.push({ userEmail: String(email) });
+    const equipmentId = firstQueryValue(readParam(req.query, 'equipmentId', 'equipment_id'));
+    const ownerId = firstQueryValue(readParam(req.query, 'ownerId', 'owner_id'));
 
     const query = {};
 
-    if (filters.length === 1) {
-        Object.assign(query, filters[0]);
-    } else if (filters.length > 1) {
-        query.$or = filters;
+    // The customer filters replace each other (a booking belongs to one
+    // customer), so they are combined with `$or` exactly as before.
+    const customerFilters = [];
+    if (userId) customerFilters.push({ userId: String(userId) });
+    if (email) customerFilters.push({ userEmail: String(email) });
+
+    if (customerFilters.length === 1) {
+        Object.assign(query, customerFilters[0]);
+    } else if (customerFilters.length > 1) {
+        query.$or = customerFilters;
     }
 
-    if (status) {
-        query.status = exactInsensitive(status);
-    }
+    // These filters narrow the result set and are ANDed with the customer
+    // filters, which is what the owner and equipment dashboards need.
+    if (status) query.status = exactInsensitive(status);
+    if (equipmentId) query.equipmentId = String(equipmentId);
+    if (ownerId) query.ownerId = String(ownerId);
 
     const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
 
     res.set('Cache-Control', 'no-store');
     res.send(result);
+});
+
+/**
+ * Updates one booking's lifecycle status.
+ *
+ * PATCH /bookings/:id/status  { "status": "Confirmed" }
+ *
+ * The client app enforces that the caller owns the booking's equipment before
+ * calling this endpoint (the Express API itself has no auth layer).
+ */
+app.patch('/bookings/:id/status', async (req, res) => {
+    const id = readText(req.params.id);
+    const requestedStatus = readText(req.body?.status);
+
+    if (!id) {
+        return res.status(400).send({ message: 'Missing booking id.' });
+    }
+
+    if (!requestedStatus) {
+        return res.status(400).send({ message: 'Missing booking status.' });
+    }
+
+    const status = BOOKING_STATUSES.find(
+        (candidate) => candidate.toLowerCase() === requestedStatus.toLowerCase()
+    );
+
+    if (!status) {
+        return res.status(400).send({
+            message: `Invalid booking status. Use one of: ${BOOKING_STATUSES.join(', ')}.`,
+        });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const update = { $set: { status, updatedAt: new Date().toISOString() } };
+    const result = await bookings.updateOne(filter, update);
+
+    if (result.matchedCount === 0) {
+        return res.status(404).send({ message: 'Booking not found.' });
+    }
+
+    const booking = await bookings.findOne(filter);
+
+    res.send({ success: true, booking });
 });
 
 // Booking totals:
