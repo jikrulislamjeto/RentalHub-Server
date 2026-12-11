@@ -326,6 +326,44 @@ app.get('/users', async (req, res) => {
     res.send(result);
 });
 
+// Canonical roles. The client app's route guards compare these exact strings,
+// so requests are normalized instead of storing whatever casing was sent.
+const USER_ROLES = ['Customer', 'Owner', 'Admin'];
+
+app.patch('/users/:id/role', async (req, res) => {
+    const { id } = req.params;
+    const requestedRole =
+        typeof req.body?.role === 'string' ? req.body.role.trim() : '';
+
+    const role = USER_ROLES.find(
+        (knownRole) => knownRole.toLowerCase() === requestedRole.toLowerCase()
+    );
+
+    if (!role) {
+        return res.status(400).send({
+            message: `Invalid role. Use one of: ${USER_ROLES.join(', ')}.`,
+        });
+    }
+
+    if (!ObjectId.isValid(id)) {
+        return res.status(400).send({ message: 'Invalid user id.' });
+    }
+
+    // `findOneAndUpdate` returns the updated document (or null when no user
+    // matched) so the client can render the saved role without refetching.
+    const user = await users.findOneAndUpdate(
+        { _id: new ObjectId(id) },
+        { $set: { role, updatedAt: new Date() } },
+        { returnDocument: 'after' }
+    );
+
+    if (!user) {
+        return res.status(404).send({ message: 'User not found.' });
+    }
+
+    res.send(user);
+});
+
 // equipments related apis
 app.get(['/equipments', '/equipements', '/equipment'], async (req, res) => {
     const filter = buildEquipmentQuery(req.query);
