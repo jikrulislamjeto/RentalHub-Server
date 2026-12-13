@@ -116,6 +116,29 @@ const verifyToken = async (req, res, next) => {
     }
 };
 
+const verifyCustomer = async (req, res, next) => {
+    if(req.user.role !== 'Customer') {
+        res.status(403).send({ message: 'Forbidden: Only customers can access this endpoint.' });
+        return;
+    }
+    next();
+}
+const verifyOwner = async (req, res, next) => {
+    if(req.user.role !== 'Owner') {
+        res.status(403).send({ message: 'Forbidden: Only owners can access this endpoint.' });
+        return;
+    }
+    next();
+}
+
+const verifyAdmin = async (req, res, next) => {
+    if(req.user.role !== 'Admin') {
+        res.status(403).send({ message: 'Forbidden: Only admins can access this endpoint.' });
+        return;
+    }
+    next();
+}
+
 
 const EQUIPMENT_COLLECTIONS = ['equipments', 'equipment', 'equipements'];
 
@@ -398,7 +421,7 @@ app.get('/users', async (req, res) => {
 // so requests are normalized instead of storing whatever casing was sent.
 const USER_ROLES = ['Customer', 'Owner', 'Admin'];
 
-app.patch('/users/:id/role', async (req, res) => {
+app.patch('/users/:id/role', verifyToken, verifyAdmin, async (req, res) => {
     const { id } = req.params;
     const requestedRole =
         typeof req.body?.role === 'string' ? req.body.role.trim() : '';
@@ -458,7 +481,7 @@ app.get('/equipments/:id', async (req, res) => {
     res.send(equipment);
 });
 
-app.post('/equipments', async (req, res) => {
+app.post('/equipments', verifyToken, verifyOwner, async (req, res) => {
     const body = req.body ?? {};
 
     if (!body.name || !body.category || !body.price || !body.location) {
@@ -467,13 +490,23 @@ app.post('/equipments', async (req, res) => {
         });
     }
 
+    // Never trust the owner sent by the client: a listing always belongs to
+    // the signed-in owner, and new listings always start as pending.
     const equipment = {
         ...body,
+        owner: {
+            id: req.user._id.toString(),
+            name: req.user.name ?? '',
+            email: req.user.email ?? '',
+            image: req.user.image ?? '',
+        },
         price: Number(body.price) || 0,
         quantity: Number(body.quantity) || 1,
-        status: body.status || 'Pending',
-        createdAt: body.createdAt || new Date().toISOString(),
+        status: 'Pending',
+        createdAt: new Date().toISOString(),
     };
+
+    delete equipment.ownerId;
 
     const result = await equipments.insertOne(equipment);
 
@@ -691,13 +724,14 @@ app.get('/bookings/count', async (req, res) => {
     res.send({ count });
 });
 
-app.post('/bookings', async (req, res) => {
+app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
     const body = req.body ?? {};
-    const user = body.user ?? {};
 
-    const userId = readText(user.id);
-    const userName = readText(user.name);
-    const userEmail = readText(user.email);
+    // The booker comes from the verified token, not the request body, so a
+    // customer can't book as someone else or bypass their own free-booking limit.
+    const userId = req.user._id.toString();
+    const userName = readText(req.user.name);
+    const userEmail = readText(req.user.email);
     const equipmentId = readText(body.equipmentId);
     const startDate = toIsoDate(body.startDate);
     const endDate = toIsoDate(body.endDate);
