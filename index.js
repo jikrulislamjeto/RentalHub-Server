@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import 'dotenv/config';
 import dns from 'node:dns';
+import { decodeProtectedHeader, importJWK, jwtVerify } from 'jose';
 import { MongoClient, ObjectId } from 'mongodb';
 import Stripe from 'stripe';
 
@@ -50,6 +51,72 @@ const port = process.env.PORT || 5000;
 app.use(express.json());
 app.use(cors());
 
+const myLogger = (req, res, next) => {
+    console.log(`Incoming request: ${req.method} ${req.originalUrl}`);
+    next();
+}
+
+/**
+ * Verifies the Better Auth JWT sent by the client app.
+ *
+ * The client signs in through Better Auth (jwt plugin), which signs short-lived
+ * EdDSA JWTs. Its public keys live in the shared `jwks` collection, so the API
+ * verifies tokens locally instead of calling the Next.js server. The resolved
+ * user is attached as `req.user` for the route handlers.
+ */
+const verifyToken = async (req, res, next) => {
+    const authHeader = req.headers.authorization;
+
+    if (!authHeader?.startsWith('Bearer ')) {
+        return res.status(401).send({ message: 'Unauthorized' });
+    }
+
+    const token = authHeader.slice('Bearer '.length).trim();
+
+    if (!token) {
+        return res.status(401).send({ message: 'Unauthorized' });
+    }
+
+    try {
+        const { kid } = decodeProtectedHeader(token);
+
+        if (!kid || !ObjectId.isValid(kid)) {
+            return res.status(401).send({ message: 'Unauthorized' });
+        }
+
+        const key = await jwks.findOne({ _id: new ObjectId(kid) });
+
+        if (!key) {
+            return res.status(401).send({ message: 'Unauthorized' });
+        }
+
+        const publicKey = await importJWK(
+            JSON.parse(key.publicKey),
+            key.alg ?? 'EdDSA'
+        );
+        const { payload } = await jwtVerify(token, publicKey);
+
+        const userId = payload.sub ?? payload.id;
+
+        if (!userId || !ObjectId.isValid(userId)) {
+            return res.status(401).send({ message: 'Unauthorized' });
+        }
+
+        const user = await users.findOne({ _id: new ObjectId(userId) });
+
+        if (!user) {
+            return res.status(401).send({ message: 'Unauthorized' });
+        }
+
+        req.user = user;
+        return next();
+    } catch (error) {
+        console.warn('Rejected API token:', error.message);
+        return res.status(401).send({ message: 'Unauthorized' });
+    }
+};
+
+
 const EQUIPMENT_COLLECTIONS = ['equipments', 'equipment', 'equipements'];
 
 // `mongodb+srv://` URIs are resolved with Node's own DNS resolver (c-ares).
@@ -77,6 +144,7 @@ const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.e
 const connectedClient = await connectToMongoDB();
 const database = connectedClient.db("rentalhubdb");
 const users = database.collection("user");
+const jwks = database.collection("jwks");
 const equipments = database.collection("equipments");
 const bookings = database.collection("bookings");
 const payments = database.collection("payments");
@@ -461,7 +529,7 @@ const BOOKING_STATUSES = [
 ];
 
 // bookings related apis
-app.get('/bookings', async (req, res) => {
+app.get('/bookings', verifyToken, async (req, res) => {
     const userId = firstQueryValue(readParam(req.query, 'userId', 'user_id'));
     const email = firstQueryValue(readParam(req.query, 'email', 'userEmail', 'user_email'));
     const status = firstQueryValue(readParam(req.query, 'status'));
@@ -485,8 +553,48 @@ app.get('/bookings', async (req, res) => {
     // These filters narrow the result set and are ANDed with the customer
     // filters, which is what the owner and equipment dashboards need.
     if (status) query.status = exactInsensitive(status);
-    if (equipmentId) query.equipmentId = String(equipmentId);
-    if (ownerId) query.ownerId = String(ownerId);
+
+    const requesterId = req.user._id.toString();
+    const requesterRole = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = requesterRole === 'admin';
+
+    if (equipmentId) {
+        const equipment = await findEquipmentById(equipmentId);
+
+        if (!equipment) {
+            return res.status(404).send({ message: 'Equipment not found.' });
+        }
+
+        // Equipment documents embed their owner as `owner.id`, not `ownerId`.
+        const equipmentOwnerId =
+            equipment.owner?.id != null
+                ? String(equipment.owner.id)
+                : equipment.ownerId != null
+                    ? String(equipment.ownerId)
+                    : null;
+
+        if (!isAdmin && equipmentOwnerId !== requesterId) {
+            return res.status(403).send({ message: 'Forbidden: You do not own this equipment.' });
+        }
+
+        query.equipmentId = String(equipmentId);
+    }
+
+    // Role scoping: owners only read bookings for their own equipment,
+    // customers only their own bookings, and admins may read anything.
+    if (isAdmin) {
+        if (ownerId) query.ownerId = String(ownerId);
+    } else if (requesterRole === 'owner') {
+        if (ownerId && String(ownerId) !== requesterId) {
+            return res.status(403).send({ message: 'Forbidden: You can only read your own bookings.' });
+        }
+        query.ownerId = requesterId;
+    } else {
+        query.$or = [
+            { userId: requesterId },
+            { userEmail: req.user.email },
+        ];
+    }
 
     const result = await bookings.find(query).sort({ createdAt: -1 }).toArray();
 
