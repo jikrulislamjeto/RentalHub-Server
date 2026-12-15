@@ -171,6 +171,7 @@ const jwks = database.collection("jwks");
 const equipments = database.collection("equipments");
 const bookings = database.collection("bookings");
 const payments = database.collection("payments");
+const favorites = database.collection("favorites");
 
 export async function connectToMongoDB() {
     try {
@@ -534,12 +535,216 @@ async function deleteEquipmentById(id) {
     return 0;
 }
 
-// Supports both `DELETE /equipments/:id` and `DELETE /equipments?id=...`.
-app.delete(['/equipments/:id', '/equipments', '/equipment/:id'], async (req, res) => {
-    const id = req.params.id || firstQueryValue(readParam(req.query, 'id'));
+/** Returns the document plus the collection it actually lives in. */
+async function findEquipmentRecordById(id) {
+    for (const name of EQUIPMENT_COLLECTIONS) {
+        const collection = database.collection(name);
+        const document = await collection.findOne({ $or: equipmentIdFilters(id) });
+        if (document) return { collection, document };
+    }
+
+    return null;
+}
+
+function isEquipmentOwner(equipment, user) {
+    const ownerId =
+        equipment?.owner?.id != null
+            ? String(equipment.owner.id)
+            : equipment?.ownerId != null
+                ? String(equipment.ownerId)
+                : null;
+
+    return Boolean(ownerId) && ownerId === String(user?._id ?? '');
+}
+
+const EQUIPMENT_EDITABLE_STRING_FIELDS = [
+    'name',
+    'category',
+    'description',
+    'brand',
+    'model',
+    'condition',
+    'location',
+    'terms',
+    'companyName',
+    'rentalType',
+];
+
+const EQUIPMENT_STATUSES = ['Pending', 'Approved', 'Rejected'];
+
+/**
+ * Builds the sanitized `$set` payload for equipment edits. Only known fields
+ * are copied; ownership and timestamps can never be overwritten by a client.
+ */
+function buildEquipmentUpdate(body, { allowStatus }) {
+    const update = {};
+
+    for (const field of EQUIPMENT_EDITABLE_STRING_FIELDS) {
+        if (body[field] !== undefined) {
+            if (typeof body[field] !== 'string') {
+                return { error: `${field} must be a string.` };
+            }
+            const value = body[field].trim();
+            if (['name', 'category', 'location', 'rentalType'].includes(field) && !value) {
+                return { error: `${field} cannot be empty.` };
+            }
+            update[field] = value;
+        }
+    }
+
+    if (body.imageUrls !== undefined) {
+        if (typeof body.imageUrls === 'string' || Array.isArray(body.imageUrls)) {
+            update.imageUrls = body.imageUrls;
+        } else {
+            return { error: 'imageUrls must be a string or an array of strings.' };
+        }
+    }
+
+    if (body.price !== undefined) {
+        const price = Number(body.price);
+        if (!Number.isFinite(price) || price < 0) {
+            return { error: 'Rental price must be a non-negative number.' };
+        }
+        update.price = price;
+    }
+
+    if (body.quantity !== undefined) {
+        const quantity = Number(body.quantity);
+        if (!Number.isInteger(quantity) || quantity < 1) {
+            return { error: 'Quantity must be a whole number of at least 1.' };
+        }
+        update.quantity = quantity;
+    }
+
+    if (body.status !== undefined) {
+        if (!allowStatus) {
+            return { error: 'Only admins can change an equipment listing status.' };
+        }
+        const requested = String(body.status).trim().toLowerCase();
+        const status = EQUIPMENT_STATUSES.find(
+            (candidate) => candidate.toLowerCase() === requested
+        );
+        if (!status) {
+            return {
+                error: `Invalid equipment status. Use one of: ${EQUIPMENT_STATUSES.join(', ')}.`,
+            };
+        }
+        update.status = status;
+    }
+
+    return { update };
+}
+
+// Admin-only approval workflow: PATCH /equipments/:id/status { status }.
+app.patch('/equipments/:id/status', verifyToken, verifyAdmin, async (req, res) => {
+    const id = readText(req.params.id);
+    const requested = readText(req.body?.status).toLowerCase();
 
     if (!id) {
         return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const status = EQUIPMENT_STATUSES.find(
+        (candidate) => candidate.toLowerCase() === requested
+    );
+
+    if (!status) {
+        return res.status(400).send({
+            message: `Invalid equipment status. Use one of: ${EQUIPMENT_STATUSES.join(', ')}.`,
+        });
+    }
+
+    const record = await findEquipmentRecordById(id);
+
+    if (!record) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    const updated = await record.collection.findOneAndUpdate(
+        { _id: record.document._id },
+        { $set: { status, updatedAt: new Date().toISOString() } },
+        { returnDocument: 'after' }
+    );
+
+    res.send({ success: true, equipment: updated, data: updated });
+});
+
+// Update a listing: admins may edit any listing (including status); owners may
+// only edit their own listings, which are sent back to Pending for re-review.
+app.patch('/equipments/:id', verifyToken, async (req, res) => {
+    const id = readText(req.params.id);
+
+    if (!id) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const record = await findEquipmentRecordById(id);
+
+    if (!record) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    const role = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = role === 'admin';
+    const isOwner = role === 'owner' && isEquipmentOwner(record.document, req.user);
+
+    if (!isAdmin && !isOwner) {
+        return res.status(403).send({
+            message: 'Forbidden: You can only update your own equipment listings.',
+        });
+    }
+
+    const { update, error } = buildEquipmentUpdate(req.body ?? {}, {
+        allowStatus: isAdmin,
+    });
+
+    if (error) {
+        return res.status(400).send({ message: error });
+    }
+
+    // Re-listing edited owner equipment always requires a fresh admin review.
+    if (isOwner && !isAdmin) {
+        update.status = 'Pending';
+    }
+
+    if (Object.keys(update).length === 0) {
+        return res.status(400).send({ message: 'No equipment fields to update.' });
+    }
+
+    update.updatedAt = new Date().toISOString();
+
+    const updated = await record.collection.findOneAndUpdate(
+        { _id: record.document._id },
+        { $set: update },
+        { returnDocument: 'after' }
+    );
+
+    res.send({ success: true, equipment: updated, data: updated });
+});
+
+// Supports both `DELETE /equipments/:id` and `DELETE /equipments?id=...`.
+// Admins can delete any listing; owners can delete their own listings only.
+app.delete(['/equipments/:id', '/equipments', '/equipment/:id'], verifyToken, async (req, res) => {
+    const id = readText(req.params.id || firstQueryValue(readParam(req.query, 'id')));
+
+    if (!id) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const record = await findEquipmentRecordById(id);
+
+    if (!record) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    const role = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = role === 'admin';
+    const isOwner = role === 'owner' && isEquipmentOwner(record.document, req.user);
+
+    if (!isAdmin && !isOwner) {
+        return res.status(403).send({
+            message: 'Forbidden: You can only delete your own equipment listings.',
+        });
     }
 
     const deletedCount = await deleteEquipmentById(String(id));
@@ -549,6 +754,63 @@ app.delete(['/equipments/:id', '/equipments', '/equipment/:id'], async (req, res
     }
 
     res.send({ success: true, deletedId: String(id) });
+});
+
+// �"?�"?�"? Favorites �"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?�"?
+
+app.get('/favorites', verifyToken, async (req, res) => {
+    const userId = req.user._id.toString();
+    const result = await favorites
+        .find({ userId })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+    res.set('Cache-Control', 'no-store');
+    res.send(result);
+});
+
+app.post('/favorites', verifyToken, async (req, res) => {
+    const equipmentId = readText(req.body?.equipmentId);
+
+    if (!equipmentId) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const equipment = await findEquipmentById(equipmentId);
+
+    if (!equipment) {
+        return res.status(404).send({ message: 'Equipment not found.' });
+    }
+
+    const userId = req.user._id.toString();
+    const now = new Date().toISOString();
+
+    await favorites.updateOne(
+        { userId, equipmentId },
+        {
+            $setOnInsert: { userId, equipmentId, createdAt: now },
+            $set: { updatedAt: now },
+        },
+        { upsert: true }
+    );
+
+    res.status(201).send({
+        success: true,
+        favorite: { userId, equipmentId, createdAt: now },
+    });
+});
+
+app.delete('/favorites/:equipmentId', verifyToken, async (req, res) => {
+    const equipmentId = readText(req.params.equipmentId);
+
+    if (!equipmentId) {
+        return res.status(400).send({ message: 'Missing equipment id.' });
+    }
+
+    const userId = req.user._id.toString();
+    await favorites.deleteOne({ userId, equipmentId });
+
+    res.send({ success: true, equipmentId });
 });
 
 // Booking lifecycle statuses. Keep in sync with the client's BOOKING_STATUSES.
@@ -643,7 +905,7 @@ app.get('/bookings', verifyToken, async (req, res) => {
  * The client app enforces that the caller owns the booking's equipment before
  * calling this endpoint (the Express API itself has no auth layer).
  */
-app.patch('/bookings/:id/status', async (req, res) => {
+app.patch('/bookings/:id/status', verifyToken, async (req, res) => {
     const id = readText(req.params.id);
     const requestedStatus = readText(req.body?.status);
 
@@ -666,6 +928,32 @@ app.patch('/bookings/:id/status', async (req, res) => {
     }
 
     const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const existing = await bookings.findOne(filter);
+
+    if (!existing) {
+        return res.status(404).send({ message: 'Booking not found.' });
+    }
+
+    const role = String(req.user.role ?? '').toLowerCase();
+    const requesterId = req.user._id.toString();
+    const isAdmin = role === 'admin';
+    let isEquipmentOwner = false;
+
+    if (role === 'owner') {
+        if (existing.ownerId != null && String(existing.ownerId) === requesterId) {
+            isEquipmentOwner = true;
+        } else if (existing.equipmentId) {
+            const equipment = await findEquipmentById(String(existing.equipmentId));
+            isEquipmentOwner = Boolean(equipment && isEquipmentOwner(equipment, req.user));
+        }
+    }
+
+    if (!isAdmin && !isEquipmentOwner) {
+        return res.status(403).send({
+            message: 'Forbidden: You can only update bookings for your own equipment.',
+        });
+    }
+
     const update = { $set: { status, updatedAt: new Date().toISOString() } };
     const result = await bookings.updateOne(filter, update);
 
