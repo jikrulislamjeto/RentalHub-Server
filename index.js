@@ -47,9 +47,68 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
 const app = express();
 const port = process.env.PORT || 5000;
 
+// Restrict browser access to the deployed client origin(s). Non-browser
+// requests (server actions, health checks, curl) carry no Origin header and
+// are still allowed; browser origins are matched against CLIENT_URL (which
+// may be a comma-separated list) plus localhost in development.
+const ALLOWED_CLIENT_ORIGINS = [
+    process.env.CLIENT_URL,
+    process.env.CORS_ORIGINS,
+]
+    .filter(Boolean)
+    .flatMap((value) => String(value).split(','))
+    .map((value) => value.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+function isAllowedOrigin(origin) {
+    if (!origin) return true;
+
+    const normalized = String(origin).trim().replace(/\/+$/, '');
+
+    if (ALLOWED_CLIENT_ORIGINS.includes(normalized)) {
+        return true;
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+        return false;
+    }
+
+    try {
+        const url = new URL(normalized);
+        return (
+            ['http:', 'https:'].includes(url.protocol) &&
+            ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+        );
+    } catch {
+        return false;
+    }
+}
+
 // Middleware
-app.use(express.json());
-app.use(cors());
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+    const origin = req.headers.origin;
+
+    if (origin && !isAllowedOrigin(origin)) {
+        return res.status(403).send({ message: 'Origin not allowed by CORS policy.' });
+    }
+
+    return next();
+});
+app.use(
+    cors({
+        origin(origin, callback) {
+            if (!origin || isAllowedOrigin(origin)) {
+                return callback(null, origin ?? false);
+            }
+            return callback(null, false);
+        },
+        credentials: true,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization'],
+    })
+);
+app.use(express.json({ limit: '1mb' }));
 
 const myLogger = (req, res, next) => {
     console.log(`Incoming request: ${req.method} ${req.originalUrl}`);
@@ -461,9 +520,29 @@ app.get('/', (req, res) => {
     res.send('RentalHub API is running!');
 });
 
-app.get('/users', async (req, res) => {
-    const cursor = users.find({});
-    const result = await cursor.toArray();
+app.get('/users', verifyToken, verifyAdmin, async (req, res) => {
+    // The admin directory only needs these fields; never expose password
+    // hashes, tokens or other internal account details from the user document.
+    const result = await users
+        .find(
+            {},
+            {
+                projection: {
+                    _id: 1,
+                    id: 1,
+                    name: 1,
+                    email: 1,
+                    image: 1,
+                    role: 1,
+                    emailVerified: 1,
+                    createdAt: 1,
+                    updatedAt: 1,
+                },
+            }
+        )
+        .toArray();
+
+    res.set('Cache-Control', 'no-store');
     res.send(result);
 });
 
@@ -1016,15 +1095,17 @@ app.patch('/bookings/:id/status', verifyToken, async (req, res) => {
 });
 
 // Booking totals:
-//   GET /bookings/count                            -> every booking in the database
-//   GET /bookings/count?bookerId=<customer id>     -> bookings made by that customer
-//   GET /bookings/count?email=<customer email>     -> bookings made by that email
+//   GET /bookings/count                            -> scoped to the caller's role
+//   GET /bookings/count?bookerId=<customer id>     -> admin/owner narrowing only
+//   GET /bookings/count?email=<customer email>     -> admin/owner narrowing only
 //   GET /bookings/count?bookerId=<id>&status=Pending
 //
 // `bookerId` is stored as `userId` on each booking, so it is accepted under
 // several aliases and combined with `email`/`status` the same way GET /bookings
-// combines its filters.
-app.get('/bookings/count', async (req, res) => {
+// combines its filters. Customers are always forced to their own bookings;
+// owners are always forced to bookings for their own equipment; admins may use
+// the optional filters against the full collection.
+app.get('/bookings/count', verifyToken, async (req, res) => {
     const bookerId = firstQueryValue(
         readParam(
             req.query,
@@ -1037,18 +1118,48 @@ app.get('/bookings/count', async (req, res) => {
     );
     const email = firstQueryValue(readParam(req.query, 'email', 'userEmail', 'user_email'));
     const status = firstQueryValue(readParam(req.query, 'status'));
+    const ownerId = firstQueryValue(readParam(req.query, 'ownerId', 'owner_id'));
 
-    const filters = [];
-
-    if (bookerId) filters.push({ userId: String(bookerId) });
-    if (email) filters.push({ userEmail: String(email) });
+    const requesterId = req.user._id.toString();
+    const requesterRole = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = requesterRole === 'admin';
+    const isOwner = requesterRole === 'owner';
 
     const query = {};
 
-    if (filters.length === 1) {
-        Object.assign(query, filters[0]);
-    } else if (filters.length > 1) {
-        query.$or = filters;
+    if (isAdmin) {
+        const filters = [];
+
+        if (bookerId) filters.push({ userId: String(bookerId) });
+        if (email) filters.push({ userEmail: String(email) });
+
+        if (filters.length === 1) {
+            Object.assign(query, filters[0]);
+        } else if (filters.length > 1) {
+            query.$or = filters;
+        }
+
+        if (ownerId) query.ownerId = String(ownerId);
+    } else if (isOwner) {
+        query.ownerId = requesterId;
+
+        const filters = [];
+
+        if (bookerId) filters.push({ userId: String(bookerId) });
+        if (email) filters.push({ userEmail: String(email) });
+
+        if (filters.length === 1) {
+            Object.assign(query, filters[0]);
+        } else if (filters.length > 1) {
+            query.$or = filters;
+        }
+    } else {
+        // Customers only ever count their own bookings, regardless of any
+        // bookerId/email/ownerId query parameters supplied by the client.
+        query.$or = [
+            { userId: requesterId },
+            { userEmail: req.user.email },
+        ];
     }
 
     if (status) {
