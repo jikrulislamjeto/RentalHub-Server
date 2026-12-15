@@ -347,10 +347,9 @@ function toIsoDate(value, fallback = null) {
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 /**
- * Free bookings per customer. The next attempt must be paid for; keep this in
- * sync with `FREE_BOOKING_LIMIT` in the client's `lib/booking.ts`.
+ * Booking totals are always calculated on the server from the equipment price,
+ * quantity and rental duration. The client-side amount is only a preview.
  */
-const FREE_BOOKING_LIMIT = 10;
 
 function readText(value) {
     return typeof value === 'string' ? value.trim() : '';
@@ -404,6 +403,56 @@ function getEquipmentCompanyName(equipment) {
         readText(equipment.owner?.name) ||
         'RentalHub'
     );
+}
+
+// Stripe amounts are stored in the smallest currency unit (poisha for BDT).
+const STRIPE_CURRENCY = String(process.env.STRIPE_CURRENCY || 'bdt')
+    .trim()
+    .toLowerCase();
+
+function toMinorUnits(amount) {
+    return Math.round(Number(amount || 0) * 100);
+}
+
+function firstHeaderValue(value) {
+    return Array.isArray(value) ? readText(value[0]) : readText(value);
+}
+
+/** Public origin of the Next.js client used for Stripe success/cancel URLs. */
+function getClientBaseUrl(req) {
+    const configured = String(
+        process.env.CLIENT_URL || process.env.CLIENT_BASE_URL || ''
+    )
+        .split(',')[0]
+        .trim()
+        .replace(/\/+$/, '');
+
+    if (configured) return configured;
+
+    const origin = firstHeaderValue(req.headers?.origin);
+    if (origin) return origin.replace(/\/+$/, '');
+
+    // Server-to-server calls from the Next.js app (server actions) carry the
+    // API host, not the browser origin. `CLIENT_URL` should be set in
+    // production; in local development the client runs on port 3000.
+    return 'http://localhost:3000';
+}
+
+/** A booking belongs to the customer who created it (id is canonical). */
+function isBookingCustomer(booking, user) {
+    if (!booking || !user) return false;
+
+    const requesterId = String(user._id ?? user.id ?? '');
+    const bookingUserId = readText(String(booking.userId ?? ''));
+
+    if (bookingUserId) {
+        return bookingUserId === requesterId;
+    }
+
+    const bookingEmail = readText(booking.userEmail).toLowerCase();
+    const userEmail = readText(user.email).toLowerCase();
+
+    return Boolean(bookingEmail) && bookingEmail === userEmail;
 }
 
 // ─── Routes ──────────────────────────────────────────────────────────────────
@@ -1016,7 +1065,7 @@ app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
     const body = req.body ?? {};
 
     // The booker comes from the verified token, not the request body, so a
-    // customer can't book as someone else or bypass their own free-booking limit.
+    // customer can't create bookings in another customer's name.
     const userId = req.user._id.toString();
     const userName = readText(req.user.name);
     const userEmail = readText(req.user.email);
@@ -1030,16 +1079,6 @@ app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
 
     if (!userId || !userEmail) {
         return res.status(400).send({ message: 'Missing booking user information.' });
-    }
-
-    const bookingsUsed = await bookings.countDocuments({ userId });
-
-    if (bookingsUsed >= FREE_BOOKING_LIMIT) {
-        return res.status(402).send({
-            message: `This account has used all ${FREE_BOOKING_LIMIT} free bookings. Complete a payment to keep booking equipment.`,
-            code: 'BOOKING_LIMIT_REACHED',
-            count: bookingsUsed,
-        });
     }
 
     if (!equipmentId) {
@@ -1146,33 +1185,182 @@ app.post('/bookings', verifyToken, verifyCustomer, async (req, res) => {
 });
 
 /**
+ * Starts a Stripe Checkout Session for one unpaid booking.
+ *
+ * POST /bookings/:id/checkout  (customer bearer token)
+ *
+ * The amount always comes from the booking document saved on the server, never
+ * from the request body, and the session metadata links the payment back to
+ * the booking so the success page can verify and update it.
+ */
+app.post('/bookings/:id/checkout', verifyToken, verifyCustomer, async (req, res) => {
+    const id = readText(req.params.id);
+
+    if (!id) {
+        return res.status(400).send({ success: false, message: 'Missing booking id.' });
+    }
+
+    const filter = ObjectId.isValid(id) ? { _id: new ObjectId(id) } : { _id: id };
+    const booking = await bookings.findOne(filter);
+
+    if (!booking) {
+        return res.status(404).send({
+            success: false,
+            code: 'NOT_FOUND',
+            message: 'Booking not found.',
+        });
+    }
+
+    if (!isBookingCustomer(booking, req.user)) {
+        return res.status(403).send({
+            success: false,
+            code: 'FORBIDDEN',
+            message: 'Forbidden: You can only pay for your own bookings.',
+        });
+    }
+
+    if (String(booking.paymentStatus || '').toLowerCase() === 'paid') {
+        return res.status(409).send({
+            success: false,
+            code: 'ALREADY_PAID',
+            message: 'This booking has already been paid.',
+            bookingId: booking._id.toString(),
+        });
+    }
+
+    const lifecycle = String(booking.status || '').toLowerCase();
+
+    if (lifecycle === 'cancelled' || lifecycle === 'rejected') {
+        return res.status(400).send({
+            success: false,
+            message: `This booking is ${booking.status} and can no longer be paid.`,
+        });
+    }
+
+    const amountMinor = toMinorUnits(booking.totalAmount);
+
+    if (!Number.isInteger(amountMinor) || amountMinor <= 0) {
+        return res.status(400).send({
+            success: false,
+            message: 'This booking has no payable amount.',
+        });
+    }
+
+    const bookingId = booking._id.toString();
+    const userId = req.user._id.toString();
+    const equipmentName = readText(booking.equipmentName) || 'Equipment rental';
+    const rentalType = readText(booking.rentalType) || 'Daily';
+    const startLabel = readText(String(booking.startDate ?? '')).slice(0, 10);
+    const endLabel = readText(String(booking.endDate ?? '')).slice(0, 10);
+    const descriptionParts = [
+        `${booking.quantity || 1} unit(s)`,
+        `${rentalType} rental`,
+    ];
+
+    if (startLabel && endLabel) descriptionParts.push(`${startLabel} to ${endLabel}`);
+
+    const clientBaseUrl = getClientBaseUrl(req);
+
+    try {
+        const checkoutSession = await stripe.checkout.sessions.create({
+            mode: 'payment',
+            allowed_payment_method_types: ['card'],
+            customer_email: readText(req.user.email) || readText(booking.userEmail) || undefined,
+            client_reference_id: bookingId,
+            line_items: [
+                {
+                    quantity: 1,
+                    price_data: {
+                        currency: STRIPE_CURRENCY,
+                        unit_amount: amountMinor,
+                        product_data: {
+                            name: `${equipmentName} rental`,
+                            description: descriptionParts.join(' · '),
+                        },
+                    },
+                },
+            ],
+            metadata: {
+                bookingId,
+                userId,
+                equipmentId: readText(String(booking.equipmentId ?? '')),
+            },
+            payment_intent_data: {
+                metadata: {
+                    bookingId,
+                    userId,
+                },
+            },
+            success_url: `${clientBaseUrl}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+            cancel_url: `${clientBaseUrl}/payment?bookingId=${encodeURIComponent(bookingId)}&canceled=1`,
+        });
+
+        if (!checkoutSession.url) {
+            return res.status(502).send({
+                success: false,
+                message: 'Stripe did not return a checkout URL. Please try again.',
+            });
+        }
+
+        res.status(201).send({
+            success: true,
+            bookingId,
+            sessionId: checkoutSession.id,
+            url: checkoutSession.url,
+            amount: amountMinor,
+            currency: STRIPE_CURRENCY,
+        });
+    } catch (error) {
+        console.error('Stripe checkout session creation failed:', error.message);
+        return res.status(502).send({
+            success: false,
+            message: 'Could not start Stripe checkout. Please try again.',
+        });
+    }
+});
+
+/**
  * Payment status lookup used by the client to enforce "pay only once".
  *
- * Query: `?userId=<id>&email=<email>` (either one is enough). Returns the most
- * recent paid payment for that customer, if one exists.
+ * Requires a signed-in user. Customers only ever see their own payments;
+ * admins may optionally narrow the lookup with `?userId=<id>&email=<email>`.
  */
-app.get('/payments/status', async (req, res) => {
-    const userId = readText(req.query?.userId);
-    const email = readText(req.query?.email);
-
-    if (!userId && !email) {
-        return res.status(400).send({ message: 'Missing userId or email.' });
-    }
+app.get('/payments/status', verifyToken, async (req, res) => {
+    const requesterId = req.user._id.toString();
+    const role = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = role === 'admin';
+    const userId = isAdmin ? readText(req.query?.userId) : requesterId;
+    const email = isAdmin ? readText(req.query?.email) : readText(req.user.email);
 
     const customerFilters = [];
 
     if (userId) customerFilters.push({ userId });
     if (email) customerFilters.push({ customerEmail: exactInsensitive(email) });
 
-    const payment = await payments.findOne(
-        { $or: customerFilters, paymentStatus: 'paid' },
-        { sort: { updatedAt: -1 } }
-    );
+    const query = { paymentStatus: 'paid' };
 
+    if (customerFilters.length === 1) {
+        Object.assign(query, customerFilters[0]);
+    } else if (customerFilters.length > 1) {
+        query.$or = customerFilters;
+    }
+
+    const payment = await payments.findOne(query, { sort: { updatedAt: -1 } });
+
+    res.set('Cache-Control', 'no-store');
     res.send({ paid: Boolean(payment), payment: payment ?? null });
 });
 
-app.post('/payments/checkout-verify', async (req, res) => {
+/**
+ * Verifies a paid Stripe Checkout Session for a booking.
+ *
+ * POST /payments/checkout-verify  { "sessionId": "cs_..." }
+ *
+ * The signed-in customer must own the booking, the paid amount/currency must
+ * match the booking total, and the transaction is recorded in `payments` while
+ * the booking is marked Paid. Safe to call repeatedly (idempotent).
+ */
+app.post('/payments/checkout-verify', verifyToken, async (req, res) => {
     const sessionId = readText(req.body?.sessionId ?? req.body?.session_id);
 
     if (!sessionId) {
@@ -1190,23 +1378,77 @@ app.post('/payments/checkout-verify', async (req, res) => {
         return res.status(404).send({ success: false, message: 'Checkout session not found.' });
     }
 
+    const requesterId = req.user._id.toString();
+    const role = String(req.user.role ?? '').toLowerCase();
+    const isAdmin = role === 'admin';
+    const bookingIdValue = readText(
+        checkout.metadata?.bookingId ?? checkout.client_reference_id
+    );
+    const sessionUserId = readText(checkout.metadata?.userId);
+
+    if (!bookingIdValue) {
+        return res.status(400).send({
+            success: false,
+            message: 'This checkout session is not linked to a booking.',
+        });
+    }
+
+    if (sessionUserId && sessionUserId !== requesterId && !isAdmin) {
+        return res.status(403).send({
+            success: false,
+            message: 'Forbidden: This checkout session belongs to another customer.',
+        });
+    }
+
+    const bookingFilter = ObjectId.isValid(bookingIdValue)
+        ? { _id: new ObjectId(bookingIdValue) }
+        : { _id: bookingIdValue };
+    const booking = await bookings.findOne(bookingFilter);
+
+    if (!booking) {
+        return res.status(404).send({
+            success: false,
+            message: 'Booking not found for this checkout session.',
+        });
+    }
+
+    if (!isBookingCustomer(booking, req.user) && !isAdmin) {
+        return res.status(403).send({
+            success: false,
+            message: 'Forbidden: You can only verify payments for your own bookings.',
+        });
+    }
+
     if (checkout.status !== 'complete' || checkout.payment_status !== 'paid') {
         return res.send({
             success: false,
             paid: false,
             alreadyVerified: false,
             payment: null,
+            booking: null,
             message: 'Payment not completed.',
             paymentStatus: checkout.payment_status,
         });
     }
 
+    const expectedAmountMinor = toMinorUnits(booking.totalAmount);
+    const paidAmountMinor = Number(checkout.amount_total);
+    const paidCurrency = String(checkout.currency || '').toLowerCase();
+
+    if (paidAmountMinor !== expectedAmountMinor || paidCurrency !== STRIPE_CURRENCY) {
+        return res.status(400).send({
+            success: false,
+            paid: false,
+            message: 'The paid amount does not match this booking total.',
+        });
+    }
+
+    const bookingId = booking._id.toString();
     const paymentIntentId =
         typeof checkout.payment_intent === 'string'
             ? checkout.payment_intent
             : checkout.payment_intent?.id ?? null;
 
-    const userId = checkout.metadata?.userId ?? null;
     const now = new Date().toISOString();
     const existing = await payments.findOne({ sessionId: checkout.id });
     const alreadyVerified = Boolean(existing);
@@ -1214,13 +1456,14 @@ app.post('/payments/checkout-verify', async (req, res) => {
     const payment = {
         sessionId: checkout.id,
         paymentIntentId,
+        bookingId,
         status: checkout.status,
         paymentStatus: checkout.payment_status,
-        amountTotal: checkout.amount_total,
-        currency: checkout.currency,
+        amountTotal: paidAmountMinor,
+        currency: paidCurrency,
         customerEmail:
             checkout.customer_details?.email ?? checkout.customer_email ?? null,
-        userId,
+        userId: sessionUserId || requesterId,
         lineItems: (checkout.line_items?.data ?? []).map((item) => ({
             description: item.description,
             quantity: item.quantity,
@@ -1235,23 +1478,27 @@ app.post('/payments/checkout-verify', async (req, res) => {
         { upsert: true }
     );
 
-    // Grant the paid plan once. Invalid/missing ids are ignored on purpose.
-    let premiumGranted = false;
+    const transactionId = paymentIntentId || checkout.id;
 
-    if (userId && ObjectId.isValid(userId)) {
-        const updateResult = await users.updateOne(
-            { _id: new ObjectId(userId) },
-            { $set: { premium: true } }
-        );
-        premiumGranted = updateResult.matchedCount > 0;
-    }
+    await bookings.updateOne(bookingFilter, {
+        $set: {
+            paymentStatus: 'Paid',
+            paymentMethod: 'Stripe',
+            transactionId,
+            checkoutSessionId: checkout.id,
+            paidAt: booking.paidAt ?? now,
+            updatedAt: now,
+        },
+    });
+
+    const updatedBooking = await bookings.findOne(bookingFilter);
 
     res.send({
         success: true,
         paid: true,
         alreadyVerified,
-        premiumGranted,
         payment: { ...payment, createdAt: existing?.createdAt ?? now },
+        booking: updatedBooking,
     });
 });
 
