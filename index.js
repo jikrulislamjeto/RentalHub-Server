@@ -22,6 +22,7 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
  *   ownerId     matches the embedded owner.id
  *   minPrice    minimum price (inclusive)
  *   maxPrice    maximum price (inclusive)
+ *   limit       maximum number of documents returned (applied via MongoDB limit, capped at 100)
  *   sort        newest (default) | oldest | price-asc | price-desc | name-asc | name-desc
  *
  * Param names are matched case-insensitively (`rentaltype` works) and a few
@@ -41,6 +42,7 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
  * @property {string} [ownerId]
  * @property {string|number} [minPrice]
  * @property {string|number} [maxPrice]
+ * @property {string|number} [limit]
  * @property {string} [sort]
  */
 
@@ -256,6 +258,17 @@ function toNumber(value) {
     if (raw === undefined || raw === null || raw === '') return undefined;
     const parsed = Number(raw);
     return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+const MAX_EQUIPMENT_LIMIT = 100;
+
+/** Parses a positive integer `limit` query param, capped for safety. */
+function parseLimit(value) {
+    const raw = firstQueryValue(value);
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 1) return undefined;
+    return Math.min(parsed, MAX_EQUIPMENT_LIMIT);
 }
 
 function escapeRegExp(value) {
@@ -587,11 +600,17 @@ app.patch('/users/:id/role', verifyToken, verifyAdmin, async (req, res) => {
 // equipments related apis
 app.get(['/equipments', '/equipements', '/equipment'], async (req, res) => {
     const filter = buildEquipmentQuery(req.query);
+    const limit = parseLimit(readParam(req.query, 'limit'));
     const collection = await resolveEquipmentCollection();
-    const result = await collection
+    const cursor = collection
         .find(filter)
-        .sort(getEquipmentSort(readParam(req.query, 'sort')))
-        .toArray();
+        .sort(getEquipmentSort(readParam(req.query, 'sort')));
+
+    if (limit !== undefined) {
+        cursor.limit(limit);
+    }
+
+    const result = await cursor.toArray();
 
     // Always reflect the current query; never let a browser/proxy cache a
     // previous (unfiltered) response.
