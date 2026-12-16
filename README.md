@@ -12,9 +12,9 @@ App Router frontend).
 
 | Resource | URL |
 | --- | --- |
-| API base URL | _add the deployed server URL here_ |
-| Live site | _add the deployed client URL here_ |
-| Client repository | _add the GitHub URL here_ |
+| API base URL | https://rentalhub-server.vercel.app |
+| Live site | https://rentalhub-client.vercel.app |
+| Client repository | https://github.com/jikrulislamjeto/PH_assignment-9_RentalHub-Client |
 
 ## Tech stack
 
