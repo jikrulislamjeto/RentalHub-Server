@@ -1,14 +1,24 @@
 {
   "name": "rentalhub-server",
   "version": "1.0.0",
-  "description": "",
+  "description": "Express and MongoDB REST API for the RentalHub equipment rental platform.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node index.js",
+    "dev": "node --watch index.js"
   },
-  "keywords": [],
+  "keywords": [
+    "rental",
+    "equipment",
+    "express",
+    "mongodb",
+    "stripe"
+  ],
   "author": "",
   "license": "ISC",
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "dependencies": {
     "cors": "^2.8.6",
