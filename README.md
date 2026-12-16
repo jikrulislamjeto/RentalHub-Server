@@ -120,8 +120,12 @@ Private routes expect `Authorization: Bearer <jwt>`.
 1. Set `DB_USER`, `DB_PASSWORD`, `STRIPE_SECRET_KEY`, and `CLIENT_URL` in the
    host's environment. `CLIENT_URL` must be the deployed client origin, or
    browser requests will be rejected by CORS.
-2. Start with `npm start` (Render, Railway, Fly.io, a VPS, etc.).
-3. On Vercel, the `export default app` at the bottom of `index.js` is used as
+2. Allow the host to reach MongoDB Atlas. Dynamic-IP hosts (Vercel, Render,
+   Railway) need `0.0.0.0/0` in the cluster's **Network Access** list, or an
+   equivalent private endpoint. Otherwise requests fail with
+   `MongoServerSelectionError: Server selection timed out`.
+3. Start with `npm start` (Render, Railway, Fly.io, a VPS, etc.).
+4. On Vercel, the `export default app` at the bottom of `index.js` is used as
    the serverless handler.
-4. Confirm `GET <api-url>/` returns `RentalHub API is running!` and that the
+5. Confirm `GET <api-url>/` returns `RentalHub API is running!` and that the
    client can load data with CORS enabled.
